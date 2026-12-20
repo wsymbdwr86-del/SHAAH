@@ -1,0 +1,163 @@
+import io
+import os
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from PIL import Image
+import telebot
+
+BOT_TOKEN = "9244957064:AAHmKn8hr0F7ohQnWgNZKq61AAxGLXbRP6M"
+
+bot = telebot.TeleBot(BOT_TOKEN)
+
+MAX_BYTES = 512 * 1024  # 512 KB
+
+
+def _save_png_bytes(im: Image.Image) -> bytes:
+    buf = io.BytesIO()
+    im.save(buf, format="PNG", optimize=True, compress_level=9)
+    return buf.getvalue()
+
+
+def _make_paletted_png(im: Image.Image, colors: int) -> bytes:
+    """ضغط PNG حقيقي مع الحفاظ على الشفافية قدر الإمكان."""
+    if im.mode == "RGBA":
+        q = im.quantize(
+            colors=colors,
+            method=Image.Quantize.FASTOCTREE,
+            dither=Image.Dither.FLOYDSTEINBERG,
+        )
+        return _save_png_bytes(q)
+
+    rgb = im.convert("RGB")
+    q = rgb.quantize(
+        colors=colors,
+        method=Image.Quantize.FASTOCTREE,
+        dither=Image.Dither.FLOYDSTEINBERG,
+    )
+    return _save_png_bytes(q)
+
+
+def bytes_to_png(data: bytes, max_size: int = 512) -> tuple[io.BytesIO, str]:
+    with Image.open(io.BytesIO(data)) as img:
+        if img.mode in ("RGBA", "LA", "PA"):
+            base = img.convert("RGBA")
+        elif img.mode == "P" and "transparency" in img.info:
+            base = img.convert("RGBA")
+        else:
+            base = img.convert("RGB")
+
+        work = base.copy()
+        work.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+
+        # محاولة 1: PNG مباشر
+        raw = _save_png_bytes(work)
+        mode_used = f"PNG {work.size[0]}x{work.size[1]}"
+
+        # محاولة 2: تقليل الألوان تدريجياً
+        if len(raw) > MAX_BYTES:
+            for colors in (256, 128, 64, 32, 16):
+                candidate = _make_paletted_png(work, colors)
+                raw = candidate
+                mode_used = f"P{colors} {work.size[0]}x{work.size[1]}"
+                if len(raw) <= MAX_BYTES:
+                    break
+
+        # محاولة 3: تصغير الأبعاد تدريجياً حتى ينزل تحت 512KB إجبارياً
+        scale = 0.85
+        while len(raw) > MAX_BYTES:
+            w, h = work.size
+            nw, nh = max(32, int(w * scale)), max(32, int(h * scale))
+            if (nw, nh) == (w, h):
+                break
+            work = base.resize((nw, nh), Image.Resampling.LANCZOS)
+
+            raw = _save_png_bytes(work)
+            mode_used = f"PNG {nw}x{nh}"
+            if len(raw) <= MAX_BYTES:
+                break
+
+            for colors in (128, 64, 32, 16, 8):
+                candidate = _make_paletted_png(work, colors)
+                raw = candidate
+                mode_used = f"P{colors} {nw}x{nh}"
+                if len(raw) <= MAX_BYTES:
+                    break
+            scale *= 0.85
+
+        out = io.BytesIO(raw)
+        out.name = "converted.png"
+        out.seek(0)
+        return out, mode_used
+
+
+@bot.message_handler(commands=["start"])
+def start_cmd(message):
+    bot.reply_to(
+        message,
+        "نسخة v3 شغالة ✅ ابعتلي أي صورة (كصورة أو كملف) ورح رجّعلك إياها PNG تحت 512KB.",
+    )
+
+
+@bot.message_handler(content_types=["photo"])
+def handle_photo(message):
+    try:
+        file_info = bot.get_file(message.photo[-1].file_id)
+        file_bytes = bot.download_file(file_info.file_path)
+        png_file, info = bytes_to_png(file_bytes)
+        size_kb = len(png_file.getvalue()) / 1024
+
+        bot.send_document(
+            message.chat.id,
+            png_file,
+            visible_file_name="image.png",
+            caption=f"تم التحويل ✅ ({size_kb:.1f} KB | {info})",
+        )
+    except Exception as e:
+        bot.reply_to(message, f"صار خطأ أثناء التحويل: {e}")
+
+
+@bot.message_handler(content_types=["document"])
+def handle_document(message):
+    mime = (message.document.mime_type or "").lower()
+    if not mime.startswith("image/"):
+        bot.reply_to(message, "الرجاء إرسال ملف صورة فقط.")
+        return
+
+    try:
+        file_info = bot.get_file(message.document.file_id)
+        file_bytes = bot.download_file(file_info.file_path)
+        png_file, info = bytes_to_png(file_bytes)
+        size_kb = len(png_file.getvalue()) / 1024
+
+        base_name = (message.document.file_name or "image").rsplit(".", 1)[0]
+        bot.send_document(
+            message.chat.id,
+            png_file,
+            visible_file_name=f"{base_name}.png",
+            caption=f"تم التحويل ✅ ({size_kb:.1f} KB | {info})",
+        )
+    except Exception as e:
+        bot.reply_to(message, f"صار خطأ أثناء التحويل: {e}")
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_health_server():
+    port = int(os.environ.get("PORT", "10000"))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
+if __name__ == "__main__":
+    start_health_server()
+    print("Bot is running...")
+    bot.infinity_polling(skip_pending=True)
